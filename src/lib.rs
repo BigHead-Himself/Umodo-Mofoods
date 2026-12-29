@@ -349,7 +349,10 @@ impl Mofoods {
             }
             "goals" => self.aiming = true,
             "eat" => if let Some(id) = self.sights.get(&area).and_then(|s| s.chosen.clone()) { self.eat(cx, area, &id) },
-            "cook" => if let Some(id) = self.sights.get(&area).and_then(|s| s.chosen.clone()).filter(|i| self.m.items.get(i).is_some_and(|t| t.kind == "recipe")) { self.cook = Some(Cook { recipe: id, step: 0, ends: None, told: false }) },
+            "cook" => if let Some(id) = self.sights.get(&area).and_then(|s| s.chosen.clone()).filter(|i| self.m.items.get(i).is_some_and(|t| t.kind == "recipe")) {
+                self.cook = Some(Cook { recipe: id, step: 0, ends: None, told: false });
+                cx.beat();
+            },
             "new-recipe" => if let Some(id) = self.m.items.make(cx, "recipe", model::obj(json!({"title": "New recipe", "portions": 2, "foods": {"rows": []}})), "The recipe is gone") { self.choose(cx, area, &id, true) },
             "new-food" => { self.new_food(cx, area, "New food"); }
             _ => match SEEKS.iter().find(|s| name.strip_prefix("show-") == Some(s.to_lowercase().as_str())) {
@@ -421,6 +424,7 @@ impl App for Mofoods {
             contexts,
             settings: vec![Setting::new("Journal", "meals", "Meals", "Their names, and from when on something counts for them", SetBy::Text, json!("Breakfast 5:00, Lunch 11:00, Snack 15:00, Dinner 17:30"))],
             tips: vec!["Type \"200 g of rice\" or \"2 eggs\" above to add it to the meal of this time.".into(), "Click a goal to see what counted for it.".into(), "Plan a meal by giving it a time that is still to come.".into()],
+            awake: true,
             ..Manifest::new("mofoods", "Mofoods", "apple", 20.0, "Nutrition: what is eaten, what is in it, and what it does to the weight")
         }
     }
@@ -476,6 +480,14 @@ impl App for Mofoods {
 
     fn tick(&mut self, cx: &mut Cx) {
         self.m.items.keep(cx);
+        if !self.over.is_empty() {
+            cx.context(&format!("mofoods:over/{}", self.over));
+        }
+    }
+
+    /// What is left of the goals of today, and a recipe that is on the stove.
+    fn beat(&mut self, cx: &mut Cx) -> Option<f64> {
+        self.m.items.keep(cx);
         let now = cx.now();
         let eaten = self.m.eaten(cx, day_of(now.at, &now));
         for a in &self.m.aims {
@@ -484,12 +496,8 @@ impl App for Mofoods {
                 cx.context(&format!("mofoods:left/{} {}", a.nutrient, few(left * nutrient(&a.nutrient).map_or(1.0, |n| n.by)).replace(',', "")));
             }
         }
-        if let Some(c) = &self.cook {
-            cx.context(&format!("mofoods:cook/{}", c.step + 1));
-        }
-        if !self.over.is_empty() {
-            cx.context(&format!("mofoods:over/{}", self.over));
-        }
+        // Another day begins with all of its goals.
+        Some(self.stove(cx).unwrap_or(600.0))
     }
 
     fn view(&mut self, ui: &mut Ui, cx: &mut Cx, v: &View) {

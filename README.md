@@ -23,8 +23,11 @@ them are crates of Umodo-Core, pinned to one commit in `Cargo.toml` (`rev`) and 
 ```
 cargo test
 cargo build --release
-target/release/mofoods --manifest
 ```
 
-The last line writes the app's manifest. Umodo starts the app from its package, a folder `packages/apps/mofoods` with
-`manifest.json` in its home; `umodo-pack` in Umodo-Core makes it.
+Umodo starts the app from its package. `umodo-pack` in Umodo-Core asks the program what it is (`--manifest`), makes the
+package and puts it into a main folder, at `packages/apps/main/mofoods/<version>`:
+
+```
+umodo-pack target/release/mofoods.exe --to <main folder>
+```

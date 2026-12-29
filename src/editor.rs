@@ -27,9 +27,17 @@ fn later(ui: &mut Ui, id: &str, is: &str, f: impl FnOnce(&mut Ui, &mut String) -
 pub struct Cook {
     pub recipe: String,
     pub step: usize,
-    /// When the countdown of this step ends, in seconds since the app began.
-    pub ends: Option<f64>,
+    /// When the countdown of this step ends.
+    pub ends: Option<std::time::Instant>,
     pub told: bool,
+}
+
+impl Cook {
+    /// How many seconds are left of the countdown. Below 0: it is over since then.
+    pub fn left(&self) -> Option<f64> {
+        let (e, now) = (self.ends?, std::time::Instant::now());
+        Some(if e > now { (e - now).as_secs_f64() } else { -(now - e).as_secs_f64() })
+    }
 }
 
 /// "for 20 minutes" in a step, in seconds.
@@ -236,6 +244,7 @@ impl Mofoods {
             }
             if ui.add(Btn::new("Cook").icon("cooking-pot").tip("One step at a time, in large letters")).clicked() {
                 self.cook = Some(Cook { recipe: id.into(), step: 0, ends: None, told: false });
+                cx.beat();
             }
         });
         let _ = t;
@@ -261,7 +270,6 @@ impl Mofoods {
         let Some(r) = self.m.items.get(&c.recipe).cloned() else { self.cook = None; return };
         let t = self.theme.clone();
         let l = steps(r.text("steps"));
-        let now = ui.input(|i| i.time);
         let mut end = false;
         metalcore::ends(ui, |ui| ui.head("cooking-pot", r.title()), |ui| {
             ui.faint(&format!("Step {} of {}", (c.step + 1).min(l.len().max(1)), l.len().max(1)));
@@ -277,7 +285,7 @@ impl Mofoods {
         ui.painter().galley(egui::pos2(q.center().x - g.size().x / 2.0, q.min.y), g, t.c.text_strong);
         ui.add_space(18.0);
         if let Some(s) = takes(&text) {
-            let left = c.ends.map(|e| (e - now).ceil() as i64);
+            let left = c.left().map(|l| l.ceil() as i64);
             ui.vertical_centered(|ui| {
                 let (q, _) = ui.allocate_exact_size(vec2(170.0, 170.0), Sense::hover());
                 let part = left.map_or(0.0, |x| 1.0 - (x as f32 / s as f32).clamp(0.0, 1.0));
@@ -290,17 +298,13 @@ impl Mofoods {
                 ui.painter().text(q.center(), Align2::CENTER_CENTER, text, egui::FontId::new(38.0, t.strong().family), t.c.text_strong);
                 let run = c.ends.is_some();
                 if ui.add(Btn::new(if run { "Stop the clock" } else { "Start the clock" }).icon(if run { "square" } else { "play" }).tip("The countdown of this step")).clicked() {
-                    c.ends = if run { None } else { Some(now + s as f64) };
+                    c.ends = if run { None } else { Some(std::time::Instant::now() + std::time::Duration::from_secs(s as u64)) };
                     c.told = false;
+                    cx.beat();
                 }
             });
-            if let Some(x) = left {
+            if left.is_some() {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-                if x <= 0 && !c.told {
-                    c.told = true;
-                    let _ = cx.call("sound", json!({"name": "done"}));
-                    cx.toast("bell-ring", format!("{}: step {} is done", r.title(), c.step + 1));
-                }
             }
         }
         ui.add_space(14.0);
@@ -325,7 +329,26 @@ impl Mofoods {
                 }
             });
         });
+        if self.cook.as_ref().is_some_and(|b| b.step != c.step) || end {
+            cx.beat();
+        }
         self.cook = (!end).then_some(c);
+    }
+
+    /// Says that a step is done, also when nothing of the app can be seen. How long until then.
+    pub fn stove(&mut self, cx: &mut Cx) -> Option<f64> {
+        let c = self.cook.as_mut()?;
+        cx.context(&format!("mofoods:cook/{}", c.step + 1));
+        let left = c.left()?;
+        if left > 0.0 {
+            return Some(left + 0.01);
+        }
+        if !std::mem::replace(&mut c.told, true) {
+            let (id, step) = (c.recipe.clone(), c.step + 1);
+            let _ = cx.call("sound", json!({"name": "done"}));
+            cx.remind("bell-ring", self.m.items.get(&id).map_or("The recipe", |r| r.title()), &format!("step {step} is done"));
+        }
+        None
     }
 
     /// The number of a barcode, typed or sent by a scanner.
