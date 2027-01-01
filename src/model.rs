@@ -4,9 +4,10 @@ use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use trakore::{DAY, HOUR, MINUTE, Rec};
-use umodo_kit::{Items, Past, Thing, at_day, day_of, day_start, ms_of_day};
+use umodo_formats::types::record::{DAY, HOUR, MINUTE, Rec};
+use umodo_formats::words::day::add_days;
 use umodo_sdk::Cx;
+use umodo_sdk::kit::{Items, Past, Thing, at_day, day_of, day_start, ms_of_day};
 
 /// Something that foods hold.
 pub struct Nutrient {
@@ -214,7 +215,7 @@ impl Model {
 
     pub fn day(&self, cx: &Cx, d: Date) -> Vec<Meal> {
         let now = cx.now();
-        self.meals(cx, day_start(d, &now), day_start(metalcore::widgets::time::add_days(d, 1), &now))
+        self.meals(cx, day_start(d, &now), day_start(add_days(d, 1), &now))
     }
 
     /// What was eaten on a day. What is planned doesn't count before its time.

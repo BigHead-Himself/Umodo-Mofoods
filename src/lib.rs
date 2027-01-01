@@ -8,25 +8,25 @@ pub mod weight;
 use crate::editor::Cook;
 use crate::journal::Sight;
 use crate::model::{Model, NUTRIENTS, few, names, nutrient};
-use egui::Ui;
 use jiff::civil::Date;
-use metalcore::widgets::time::add_days;
-use metalcore::{Btn, Metal, Theme, th};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use trakore::DAY;
-use umodo_explore::{Did, Explorer, InfoKind, Item, Kind, Listed, Saved, Shown};
+use std::collections::{BTreeMap, HashSet};
 use umodo_formats::time::utc_text;
 use umodo_formats::types::info::ViewKind;
-use umodo_kit::quick::Added;
-use umodo_kit::{Period, Scale, Timed, day_of, ms_of_day};
-use umodo_sdk::{App, Area, Command, Context, Cx, Division, Edge, Manifest, Panel, Run, Section, SetBy, Setting, View};
+use umodo_formats::types::record::DAY;
+use umodo_formats::words::day::{add_days, long};
+use umodo_sdk::explore::{Did, Explorer, InfoKind, Item, Kind, Listed, Saved, Shown, Timed};
+use umodo_sdk::kit::{Period, Scale, Word, day_of, day_start, ms_of_day, read};
+use umodo_sdk::parts::kit::Added;
+use umodo_sdk::parts::{Btn, row};
+use umodo_sdk::run::{App, View};
+use umodo_sdk::ui::Ui;
+use umodo_sdk::{Area, Command, Context, Cx, Division, Edge, Manifest, Panel, Run, Section, SetBy, Setting};
 
 pub struct Mofoods {
     pub m: Model,
     pub ex: Timed,
     pub sights: BTreeMap<Area, Sight>,
-    pub theme: Theme,
     /// Nutrients that the journal shows.
     pub columns: Vec<String>,
     /// The weight that somebody wants to get to.
@@ -34,11 +34,11 @@ pub struct Mofoods {
     /// The goals are being set.
     pub aiming: bool,
     pub cook: Option<Cook>,
-    /// A barcode that is being typed, and for how many pictures its field takes the keys.
-    pub scanning: Option<(String, u8)>,
+    /// A barcode that is being typed.
+    pub scanning: Option<String>,
     /// Which of its units the food editor shows what is in it for.
     pub per: usize,
-    over: String,
+    over: &'static str,
 }
 
 /// F1 to F6.
@@ -86,21 +86,21 @@ fn seeks() -> Vec<Saved> {
 pub fn app() -> Box<dyn App> {
     Box::new(Mofoods {
         m: Model::default(),
-        ex: Timed::new(&["explore"], vec![("Journal", Scale::Day), ("Weight", Scale::Year), ("Nutrients", Scale::Month)], list, |_, l, shelf, pics| {
-            let mut e = Explorer::new(Box::new(l), shelf, pics);
-            e.extra = vec![("journal".into(), "Journal".into(), "book-open".into()), ("weight".into(), "Weight".into(), "scale".into()), ("nutrients".into(), "Nutrients".into(), "layout-grid".into())];
-            e.nothing = ("Nothing yet".into(), "What you eat, foods and recipes show up here.".into());
-            e
+        ex: Timed::new(&["explore"], vec![("Journal", Scale::Day), ("Weight", Scale::Year), ("Nutrients", Scale::Month)], seeks(), list, |_, l| {
+            Explorer::new(l)
+                .nothing("Nothing yet", "What you eat, foods and recipes show up here.")
+                .with_own("journal", "Journal", "book-open")
+                .with_own("weight", "Weight", "scale")
+                .with_own("nutrients", "Nutrients", "layout-grid")
         }),
         sights: BTreeMap::new(),
-        theme: Theme::default(),
         columns: ["energy", "protein", "carb", "lipid"].map(String::from).to_vec(),
         wanted: None,
         aiming: false,
         cook: None,
         scanning: None,
         per: 0,
-        over: String::new(),
+        over: "",
     })
 }
 
@@ -110,9 +110,7 @@ impl Mofoods {
         if let Some(s) = self.sights.get_mut(&area) {
             s.chosen = Some(id.into());
         }
-        if let Some(e) = self.ex.ex.get(area) {
-            e.pick(id);
-        }
+        self.ex.ex.pick(area, id);
         if open {
             self.side(cx, area, true);
         }
@@ -125,12 +123,8 @@ impl Mofoods {
         }
     }
 
-    pub fn show(&mut self, cx: &mut Cx, area: Area, seek: &str) {
-        let saved = self.ex.ex.shelf.borrow().seeks.iter().find(|x| x.name == seek).cloned();
-        if let (Some(e), Some(x)) = (self.ex.ex.get(area), saved) {
-            e.take(&x);
-        }
-        cx.changed(area);
+    pub fn show(&mut self, area: Area, seek: &str) {
+        self.ex.ex.show(area, seek);
     }
 
     /// The journal, at a day.
@@ -140,9 +134,9 @@ impl Mofoods {
             s.go = Some(d);
             s.only = None;
         }
-        self.show(cx, area, "Journal");
+        self.show(area, "Journal");
         self.side(cx, area, false);
-        self.ex.set_period(cx, area, Period::new(Scale::Day, d));
+        self.ex.set_period(area, Period::new(Scale::Day, d));
     }
 
     /// The meal that something is added to: the one that was used last on this day, or that of this time.
@@ -153,58 +147,11 @@ impl Mofoods {
         last.unwrap_or_else(|| (d, self.m.name_at(ms_of_day(now.at, &now))))
     }
 
-    fn list_all(&self, cx: &Cx) -> Vec<Item> {
-        let now = cx.now();
-        let mut n: BTreeMap<String, i64> = BTreeMap::new();
-        let meals = self.m.meals(cx, now.at - 400 * DAY, now.at + 30 * DAY);
-        meals.iter().flat_map(|m| &m.rows).for_each(|r| *n.entry(r.thing().to_string()).or_default() += 1);
-        let with = |mut i: Item, l: &model::Inside| {
-            for (k, v) in l {
-                let by = nutrient(k).map_or(1.0, |n| n.by);
-                let v = v * by;
-                let by = if v >= 99.5 { 1.0 } else if v >= 9.95 { 10.0 } else { 100.0 };
-                i = i.info(k, json!((v * by).round() / by));
-            }
-            i
-        };
-        let mut out = vec![];
-        for t in self.m.items.all() {
-            let food = t.kind == "food";
-            let icon = if !t.text("icon").is_empty() { t.text("icon") } else if food { "apple" } else { "cooking-pot" };
-            let mut i = Item::new(&t.kind, &t.id, t.title(), icon).hue(if food { 110.0 } else { 20.0 }).info("eaten", json!(n.get(&t.id).copied().unwrap_or(0)));
-            for k in ["brand", "portions", "takes", "source", "tag"] {
-                if !t.whole(k).is_null() {
-                    i = i.info(k, t.whole(k).clone());
-                }
-            }
-            let inside = if food { t.whole("per-100").as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect() } else { self.m.of_recipe(&t.id) };
-            if !food {
-                i = i.info("holds", json!(self.m.rows_of(&t.id).iter().map(|r| r.title.clone()).collect::<Vec<_>>().join(", ")));
-            }
-            out.push(with(i, &inside));
-        }
-        let mut days: BTreeMap<Date, model::Inside> = BTreeMap::new();
-        for m in &meals {
-            let l = m.inside();
-            if m.t <= now.at {
-                model::add_up(days.entry(day_of(m.t, &now)).or_default(), &l, 1.0);
-            }
-            let i = Item::new("meal", format!("meal@{}#{}", m.track, m.t), &m.name, model::icon_of(&m.name)).hue(20.0).info("time", json!(utc_text(m.t))).info("meal", json!(m.name)).info("holds", json!(m.rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>().join(", ")));
-            let i = with(i, &l);
-            out.push(i.dim(m.t > now.at));
-        }
-        for (d, l) in days {
-            let t = umodo_kit::day_start(d, &now);
-            out.push(with(Item::new("day", format!("day@{d}"), journal::long_day(d), "calendar").hue(210.0).info("time", json!(utc_text(t))), &l));
-        }
-        out
-    }
-
     /// Adds what was typed: "200 g of rice".
     fn add_text(&mut self, cx: &mut Cx, area: Area, text: &str) {
         let now = cx.now();
         let units = self.all_units();
-        let r = umodo_kit::quick::read(text, &now, &units.iter().map(String::as_str).collect::<Vec<_>>());
+        let r = read(text, &now, &units.iter().map(String::as_str).collect::<Vec<_>>());
         let (mut d, mut name) = self.meal(cx, area);
         if let Some(day) = r.day {
             d = day;
@@ -248,7 +195,7 @@ impl Mofoods {
         let mut act = "";
         let mut added = None;
         let units = self.all_units();
-        let r = umodo_kit::quick::read(&quick.text, &now, &units.iter().map(String::as_str).collect::<Vec<_>>());
+        let r = read(&quick.text, &now, &units.iter().map(String::as_str).collect::<Vec<_>>());
         let mut words = r.words(&now);
         // What it would be, before it is added.
         if !quick.text.trim().is_empty() {
@@ -256,15 +203,15 @@ impl Mofoods {
             if let Some(id) = self.m.fitting(cx, title, ms, 1).first() {
                 let (a, u) = r.amount.clone().or(self.last_amount(cx, id)).unwrap_or((1.0, String::new()));
                 if let Some(p) = self.m.portion(id, a, &u) {
-                    words = vec![umodo_kit::Word { icon: "apple".into(), text: format!("{} {} {}", few(p.amount), p.unit, p.title) }, umodo_kit::Word { icon: "flame".into(), text: format!("{} kcal", few(p.inside.get("energy").copied().unwrap_or(0.0))) }];
+                    words = vec![Word { icon: "apple".into(), text: format!("{} {} {}", few(p.amount), p.unit, p.title) }, Word { icon: "flame".into(), text: format!("{} kcal", few(p.inside.get("energy").copied().unwrap_or(0.0))) }];
                 }
             } else {
-                words.insert(0, umodo_kit::Word { icon: "plus".into(), text: "A new food".into() });
+                words.insert(0, Word { icon: "plus".into(), text: "A new food".into() });
             }
         }
         let often = if quick.text.is_empty() { self.m.fitting(cx, "", ms, 6) } else { vec![] };
         let before: Vec<(String, String)> = often.iter().filter_map(|id| self.m.items.get(id)).map(|t| (if t.text("icon").is_empty() { "apple".into() } else { t.text("icon").to_string() }, t.title().to_string())).collect();
-        metalcore::row(ui, |ui| {
+        row(ui, |ui| {
             let tight = ui.available_width() < 430.0;
             let b = if tight { Btn::new("") } else { Btn::new("Add food").hot("N") };
             if ui.add(b.icon("plus").main().tip("To the meal that was used last, or that of this time of the day")).clicked() {
@@ -297,13 +244,11 @@ impl Mofoods {
         let day = self.sights.get(&area).map_or(p.day, |s| s.day);
         // In the journal, the day in sight is the period.
         if scales == [Scale::Day] && p.day != day {
-            self.ex.set_period(cx, area, Period::new(Scale::Day, day));
+            self.ex.set_period(area, Period::new(Scale::Day, day));
         }
         let is = self.ex.period(area).unwrap_or(p);
-        let eaten: std::collections::HashSet<Date> = self.m.meals(cx, now.at - 400 * DAY, now.at + 30 * DAY).iter().map(|m| day_of(m.t, &now)).collect();
-        let mut ex = std::mem::replace(&mut self.ex, Timed::new(&[], vec![], list, |_, l, s, p| Explorer::new(Box::new(l), s, p)));
-        ex.strip(ui, cx, area, scales, &now, &|d| eaten.contains(&d), |_| ());
-        self.ex = ex;
+        let eaten: HashSet<Date> = self.m.meals(cx, now.at - 400 * DAY, now.at + 30 * DAY).iter().map(|m| day_of(m.t, &now)).collect();
+        self.ex.strip(ui, area, scales, &now, &|d| eaten.contains(&d), |_| ());
         let new = self.ex.period(area).unwrap_or(is);
         if new != is && scales == [Scale::Day] && let Some(s) = self.sights.get_mut(&area) {
             s.day = new.day;
@@ -320,13 +265,12 @@ impl Mofoods {
                 self.go(cx, area, d);
                 if let Some(s) = self.sights.get_mut(&area) {
                     s.meal = Some((d, meal.clone()));
-                    s.high.remove(&d);
                     s.fresh = Some((d, meal));
                     s.quick.focus = true;
                 }
             }
             "quick" => if let Some(s) = self.sights.get_mut(&area) { s.quick.focus = true },
-            "scan" => self.scanning = Some((String::new(), 3)),
+            "scan" => self.scanning = Some(String::new()),
             "yesterday" => {
                 let (d, meal) = self.meal(cx, area);
                 self.same(cx, d, &meal);
@@ -343,7 +287,7 @@ impl Mofoods {
             "previous" | "next" => {
                 let n = if name == "next" { 1 } else { -1 };
                 match self.ex.period(area) {
-                    Some(p) if p.scale != Scale::Day => { let mut p = p; p.step(n); self.ex.set_period(cx, area, p) }
+                    Some(p) if p.scale != Scale::Day => { let mut p = p; p.step(n); self.ex.set_period(area, p) }
                     _ => { let d = self.sights.get(&area).map_or(today, |s| s.day); self.go(cx, area, add_days(d, n)) }
                 }
             }
@@ -356,7 +300,7 @@ impl Mofoods {
             "new-recipe" => if let Some(id) = self.m.items.make(cx, "recipe", model::obj(json!({"title": "New recipe", "portions": 2, "foods": {"rows": []}})), "The recipe is gone") { self.choose(cx, area, &id, true) },
             "new-food" => { self.new_food(cx, area, "New food"); }
             _ => match SEEKS.iter().find(|s| name.strip_prefix("show-") == Some(s.to_lowercase().as_str())) {
-                Some(s) => self.show(cx, area, s),
+                Some(s) => self.show(area, s),
                 None => return false,
             },
         }
@@ -364,21 +308,68 @@ impl Mofoods {
     }
 }
 
+/// All foods, recipes, meals and days.
+fn list_all(x: &Model, cx: &Cx) -> Vec<Item> {
+    let now = cx.now();
+    let mut n: BTreeMap<String, i64> = BTreeMap::new();
+    let meals = x.meals(cx, now.at - 400 * DAY, now.at + 30 * DAY);
+    meals.iter().flat_map(|m| &m.rows).for_each(|r| *n.entry(r.thing().to_string()).or_default() += 1);
+    let with = |mut i: Item, l: &model::Inside| {
+        for (k, v) in l {
+            let by = nutrient(k).map_or(1.0, |n| n.by);
+            let v = v * by;
+            let by = if v >= 99.5 { 1.0 } else if v >= 9.95 { 10.0 } else { 100.0 };
+            i = i.info(k, json!((v * by).round() / by));
+        }
+        i
+    };
+    let mut out = vec![];
+    for t in x.items.all() {
+        let food = t.kind == "food";
+        let icon = if !t.text("icon").is_empty() { t.text("icon") } else if food { "apple" } else { "cooking-pot" };
+        let mut i = Item::new(&t.kind, &t.id, t.title(), icon).hue(if food { 110.0 } else { 20.0 }).info("eaten", json!(n.get(&t.id).copied().unwrap_or(0)));
+        for k in ["brand", "portions", "takes", "source", "tag"] {
+            if !t.whole(k).is_null() {
+                i = i.info(k, t.whole(k).clone());
+            }
+        }
+        let inside = if food { t.whole("per-100").as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect() } else { x.of_recipe(&t.id) };
+        if !food {
+            i = i.info("holds", json!(x.rows_of(&t.id).iter().map(|r| r.title.clone()).collect::<Vec<_>>().join(", ")));
+        }
+        out.push(with(i, &inside));
+    }
+    let mut days: BTreeMap<Date, model::Inside> = BTreeMap::new();
+    for m in &meals {
+        let l = m.inside();
+        if m.t <= now.at {
+            model::add_up(days.entry(day_of(m.t, &now)).or_default(), &l, 1.0);
+        }
+        let i = Item::new("meal", format!("meal@{}#{}", m.track, m.t), &m.name, model::icon_of(&m.name)).hue(20.0).info("time", json!(utc_text(m.t))).info("meal", json!(m.name)).info("holds", json!(m.rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>().join(", ")));
+        let i = with(i, &l);
+        out.push(i.dim(m.t > now.at));
+    }
+    for (d, l) in days {
+        let t = day_start(d, &now);
+        out.push(with(Item::new("day", format!("day@{d}"), long(d), "calendar").hue(210.0).info("time", json!(utc_text(t))), &l));
+    }
+    out
+}
+
 impl App for Mofoods {
     fn manifest(&self) -> Manifest {
-        let mut sections = vec![Section::new("add", "Add food", "plus", "What was eaten, in plain words").bare()];
-        sections.extend(umodo_explore::sections());
-        sections.extend([
+        let sections = vec![
+            Section::new("add", "Add food", "plus", "What was eaten, in plain words").bare(),
             Section::new("goals", "Goals", "target", "How far along the day in sight is"),
             Section::new("editor", "Food or Recipe", "apple", "What is in the selected food, or the selected recipe").fills(),
-        ]);
-        let mut explore = umodo_explore::area("explore", "Explore", "utensils", "What was eaten, foods, recipes, and the weight", &[], &["goals", "editor"]).up();
+        ];
+        let mut explore = umodo_sdk::explore::area("explore", "Explore", "utensils", "What was eaten, foods, recipes, and the weight", &[], &["goals", "editor"]).up();
         for p in explore.panels.iter_mut().filter(|p| p.edge == Edge::Left) {
             *p = std::mem::take(p).closed();
         }
         // The quick add takes the place of the search bar.
         for p in explore.panels.iter_mut().filter(|p| p.edge == Edge::Top) {
-            *p = Panel::at(Edge::Top).with(Division::bar("add")).with(Division::bar("seeks"));
+            *p = Panel::at(Edge::Top).with(Division::bar("add")).with(Division::new(0.0, &["seeks"]));
         }
         let c = |name: &str, title: &str, icon: &str, keys: &[&str]| Command::new(name, title, icon, keys).area("explore").group("Journal");
         let mut own = vec![
@@ -397,26 +388,18 @@ impl App for Mofoods {
             c("cook", "Cook the selected recipe", "cooking-pot", &[]),
             c("new-recipe", "New recipe", "cooking-pot", &[]),
             c("new-food", "New food", "apple", &[]),
+            // The core carries it out. T is for today here.
+            Command::new("item-tags", "Tags", "tags", &["Alt+T"]).area("explore").group("Explore"),
         ];
         for (n, s) in SEEKS.iter().enumerate() {
             own.push(Command::new(&format!("show-{}", s.to_lowercase()), s, ["book-open", "cooking-pot", "apple", "scale", "layout-grid"][n], &[&format!("F{}", n + 1)]).area("explore").group("Seeks"));
         }
-        let taken: Vec<String> = own.iter().flat_map(|c| c.keys.clone()).collect();
-        let mut cmds = umodo_explore::commands(&["explore"]);
-        for c in &mut cmds {
-            c.keys.retain(|k| !taken.contains(k));
-            if c.name == "item-tags" {
-                c.keys = vec!["Alt+T".into()];
-            }
-        }
-        own.extend(cmds);
         own.push(Command::new("undo", "Take the last change back", "undo-2", &["Ctrl+Z"]).group("Edit"));
-        let mut contexts = umodo_explore::contexts();
-        contexts.extend([
+        let contexts = vec![
             Context::new("mofoods:over", "What the mouse is over", "day, meal, portion, food, recipe or nothing"),
             Context::new("mofoods:left", "A goal isn't reached yet today", "Its value is the nutrient and what is left of it"),
             Context::new("mofoods:cook", "A recipe is being cooked", "Its value is the step"),
-        ]);
+        ];
         Manifest {
             areas: vec![explore],
             sections,
@@ -430,8 +413,6 @@ impl App for Mofoods {
     }
 
     fn start(&mut self, cx: &mut Cx) {
-        let folder = cx.call("folder", json!({"of": "stuff"})).ok().and_then(|v| v.as_str().map(|s| std::path::Path::new(s).join("assets/seeks/mofoods")));
-        self.ex.ex.shelve(folder.as_deref(), seeks());
         self.event(cx, "settings", &Value::Null);
     }
 
@@ -454,12 +435,12 @@ impl App for Mofoods {
         let now = cx.now();
         let today = day_of(now.at, &now);
         self.m.items.keep(cx);
-        self.ex.open(a, kind, state, today);
+        self.ex.open(cx, a, kind, state, today);
         let mut s = Sight::new(state["day"].as_str().and_then(|d| d.parse().ok()).unwrap_or(today));
         s.chosen = state["thing"].as_str().map(String::from);
         self.sights.insert(a, s);
         if let Some(x) = state["show"].as_str() {
-            self.show(cx, a, &x.to_string());
+            self.show(a, x);
         }
     }
 
@@ -501,21 +482,19 @@ impl App for Mofoods {
     }
 
     fn view(&mut self, ui: &mut Ui, cx: &mut Cx, v: &View) {
-        self.theme = (*th(ui)).clone();
         let a = v.area;
         let mark = self.m.mark() ^ (cx.now().at / DAY) as u64;
-        let mut ex = std::mem::replace(&mut self.ex, Timed::new(&[], vec![], list, |_, l, s, p| Explorer::new(Box::new(l), s, p)));
         // The list is the same for every period.
-        ex.fill(a, mark, |_| Some(self.list_all(cx)));
-        self.ex = ex;
+        let m = &self.m;
+        self.ex.fill(a, mark, |_| Some(list_all(m, cx)));
         match v.section() {
             "add" => v.first_row(ui, |ui| self.top(ui, cx, a)),
             "goals" => self.goals_panel(ui, cx, a),
             "editor" => self.editor(ui, cx, a),
             "" if self.cook.is_some() => self.cooking(ui, cx, a),
             _ => {
-                if !self.ex.ex.view(ui, cx, v) && v.is_main() {
-                    match self.ex.ex.get(a).and_then(|e| e.custom.clone()).as_deref() {
+                if !self.ex.ex.view(ui, v) && v.is_main() {
+                    match self.ex.ex.own(a).as_deref() {
                         Some("weight") => {
                             self.strip(ui, cx, a, &[Scale::Week, Scale::Month, Scale::Year]);
                             self.weight_view(ui, cx, a);
@@ -530,7 +509,7 @@ impl App for Mofoods {
                         }
                     }
                     let s = self.sights.get(&a);
-                    self.over = if !v.focus { String::new() } else if s.is_some_and(|s| s.over.is_some()) { "portion".into() } else { "nothing".into() };
+                    self.over = if !v.focus { "" } else if s.is_some_and(|s| s.over.is_some()) { "portion" } else { "nothing" };
                 }
             }
         }
@@ -538,7 +517,7 @@ impl App for Mofoods {
             self.set_goals(ui, cx);
             self.scan(ui, cx, a);
         }
-        for (area, d) in self.ex.ex.did(cx) {
+        for (area, d) in self.ex.ex.did() {
             match d {
                 Did::Picked => {
                     let i = self.ex.ex.active(Some(area)).filter(|i| i.kind == "food" || i.kind == "recipe").map(|i| i.id.clone());
@@ -571,7 +550,7 @@ impl App for Mofoods {
             }
             return true;
         }
-        let Some(a) = self.ex.area(r.area) else { return self.ex.ex.run(cx, r) };
-        self.command(cx, a, &r.command) || self.ex.ex.run(cx, r)
+        let Some(a) = self.ex.area(r.area) else { return false };
+        self.command(cx, a, &r.command)
     }
 }
