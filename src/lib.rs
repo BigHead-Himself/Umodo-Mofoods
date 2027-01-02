@@ -327,6 +327,9 @@ fn list_all(x: &Model, cx: &Cx) -> Vec<Item> {
         let food = t.kind == "food";
         let icon = if !t.text("icon").is_empty() { t.text("icon") } else if food { "apple" } else { "cooking-pot" };
         let mut i = Item::new(&t.kind, &t.id, t.title(), icon).hue(if food { 110.0 } else { 20.0 }).info("eaten", json!(n.get(&t.id).copied().unwrap_or(0)));
+        if !t.text("picture").is_empty() {
+            i = i.picture(t.text("picture"));
+        }
         for k in ["brand", "portions", "takes", "source", "tag"] {
             if !t.whole(k).is_null() {
                 i = i.info(k, t.whole(k).clone());

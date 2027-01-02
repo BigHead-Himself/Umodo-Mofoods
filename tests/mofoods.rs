@@ -1,7 +1,7 @@
 //! Food is typed in, changed, taken back, and counts for the goals.
 
 use serde_json::{Value, json};
-use umodo_try::{World, rest, run, until};
+use umodo_try::{World, dot, rest, run, until};
 
 fn records(w: &World, kind: &str) -> Vec<Value> {
     let p = w.home.join("your-stuff/tracks/studio-pc/mofoods").join(kind).join("2026-11.jsonl");
@@ -62,6 +62,17 @@ fn a_day_of_food() {
     until(&mut q, "recipes are there", |q| q.says("Lentil soup"));
     q.click("Lentil soup");
     until(&mut q, "the editor is there", |q| q.says("One portion") && q.says("Cook"));
+    // A picture of it, which is kept with Mofoods.
+    let photo = w.home.join("studio/A bowl of soup.png");
+    dot(&photo);
+    q.click("Picture of the dish");
+    until(&mut q, "a picture can be chosen", |q| q.says("Search, or type a path"));
+    q.write(&photo.to_string_lossy());
+    until(&mut q, "it is the one of the path", |q| q.says("A bowl of soup.png"));
+    q.hot("Enter");
+    let soup = || w.call("mofoods", "item.all", json!({"kinds": ["recipe"]})).as_array().unwrap().iter().find(|r| r["infos"]["title"] == "Lentil soup").unwrap()["infos"]["picture"].clone();
+    until(&mut q, "the recipe has it", |q| soup() == "assets/mofoods/pictures/A bowl of soup.png" && !q.says("Picture of the dish"));
+    assert!(w.home.join("your-stuff/assets/mofoods/pictures/A bowl of soup.png").is_file());
     run(&mut q, "mofoods", "eat", json!({}));
     // It goes to the meal that was used last, breakfast.
     until(&mut q, "it was eaten", |_| records(&w, "food.meal").iter().rfind(|r| r["v"]["name"] == "Breakfast").is_some_and(|r| r["v"]["rows"].as_array().unwrap().last().is_some_and(|x| x["unit"] == "portion" && x["title"] == "Lentil soup")));

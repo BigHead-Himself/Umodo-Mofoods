@@ -7,9 +7,9 @@ use serde_json::{Map, Value, json};
 use umodo_formats::types::record::{HOUR, SECOND};
 use umodo_sdk::color::theme;
 use umodo_sdk::kit::{day_of, ms_of_day};
-use umodo_sdk::node::Group;
+use umodo_sdk::node::{Group, Pic};
 use umodo_sdk::parts::kit::{Cell, RowDid, Rows};
-use umodo_sdk::parts::{Btn, Field, Num, Pop, TimeBox, ends, later, nest, pop, row, scroll_y, show};
+use umodo_sdk::parts::{Btn, Field, Num, Pop, TimeBox, ends, later, nest, pic, pop, row, scroll_y, show};
 use umodo_sdk::ui::Ui;
 use umodo_sdk::{Area, Cx};
 
@@ -173,6 +173,9 @@ impl Mofoods {
         let w = ui.available_width();
         if let Some(s) = later(ui, "title", r.title(), |x| x.faint("Name").wide(w)) {
             self.m.items.set(cx, id, "title", json!(s));
+        }
+        if let Some(f) = pic(ui, "picture", Pic::default().file(r.text("picture")).icon("image").text("Picture of the dish").high((w * 0.6).min(260.0))) {
+            self.m.items.set(cx, id, "picture", if f.is_empty() { Value::Null } else { json!(f) });
         }
         let mut portions = r.number("portions").unwrap_or(1.0);
         row(ui, |ui| {
