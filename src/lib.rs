@@ -5,7 +5,7 @@ pub mod journal;
 pub mod model;
 pub mod weight;
 
-use crate::editor::Cook;
+use crate::editor::{COOKS, Cook};
 use crate::journal::Sight;
 use crate::model::{Model, NUTRIENTS, few, names, nutrient};
 use jiff::civil::Date;
@@ -21,7 +21,7 @@ use umodo_sdk::parts::kit::Added;
 use umodo_sdk::parts::{Btn, row};
 use umodo_sdk::run::{App, View};
 use umodo_sdk::ui::Ui;
-use umodo_sdk::{Area, Command, Context, Cx, Division, Edge, Manifest, Panel, Run, Section, SetBy, Setting};
+use umodo_sdk::{Area, Command, Context, Cx, Division, Edge, Manifest, Meanwhile, Panel, Run, Section, SetBy, Setting, While};
 
 pub struct Mofoods {
     pub m: Model,
@@ -294,8 +294,7 @@ impl Mofoods {
             "goals" => self.aiming = true,
             "eat" => if let Some(id) = self.sights.get(&area).and_then(|s| s.chosen.clone()) { self.eat(cx, area, &id) },
             "cook" => if let Some(id) = self.sights.get(&area).and_then(|s| s.chosen.clone()).filter(|i| self.m.items.get(i).is_some_and(|t| t.kind == "recipe")) {
-                self.cook = Some(Cook { recipe: id, step: 0, ends: None, told: false });
-                cx.beat();
+                self.put_on(cx, &id);
             },
             "new-recipe" => if let Some(id) = self.m.items.make(cx, "recipe", model::obj(json!({"title": "New recipe", "portions": 2, "foods": {"rows": []}})), "The recipe is gone") { self.choose(cx, area, &id, true) },
             "new-food" => { self.new_food(cx, area, "New food"); }
@@ -407,7 +406,6 @@ impl App for Mofoods {
             contexts,
             settings: vec![Setting::new("Journal", "meals", "Meals", "Their names, and from when on something counts for them", SetBy::Text, json!("Breakfast 5:00, Lunch 11:00, Snack 15:00, Dinner 17:30"))],
             tips: vec!["Type \"200 g of rice\" or \"2 eggs\" above to add it to the meal of this time.".into(), "Click a goal to see what counted for it.".into(), "Plan a meal by giving it a time that is still to come.".into()],
-            awake: true,
             ..Manifest::new("mofoods", "Mofoods", "apple", 20.0, "Nutrition: what is eaten, what is in it, and what it does to the weight")
         }
     }
@@ -425,6 +423,7 @@ impl App for Mofoods {
             self.m.names = names(v["meals"].as_str().unwrap_or(""));
             self.m.aims = serde_json::from_value(v["goals"].clone()).unwrap_or_default();
             self.wanted = v["wanted"].as_f64();
+            self.cook = serde_json::from_value::<Option<Cook>>(v["cook"].clone()).ok().flatten().filter(|c| cx.clock() - c.since < COOKS);
             if let Ok(l) = serde_json::from_value::<Vec<String>>(v["columns"].clone()) {
                 self.columns = l;
             }
@@ -466,19 +465,48 @@ impl App for Mofoods {
         }
     }
 
-    /// What is left of the goals of today, and a recipe that is on the stove.
+    /// A recipe that is on the stove.
     fn beat(&mut self, cx: &mut Cx) -> Option<f64> {
-        self.m.items.keep(cx);
+        self.stove(cx)
+    }
+
+    /// The core knows by itself what is left of the goals of the next days, and when a step is done.
+    fn meanwhile(&mut self, cx: &mut Cx) -> Option<Meanwhile> {
         let now = cx.now();
-        let eaten = self.m.eaten(cx, day_of(now.at, &now));
-        for a in &self.m.aims {
-            let left = a.least.or(a.most).unwrap_or(0.0) - eaten.get(&a.nutrient).copied().unwrap_or(0.0);
-            if left > 0.0 {
-                cx.context(&format!("mofoods:left/{} {}", a.nutrient, few(left * nutrient(&a.nutrient).map_or(1.0, |n| n.by)).replace(',', "")));
+        let mut m = Meanwhile { tracks: vec!["food.meal".into()], ..Default::default() };
+        if let Some(c) = &self.cook {
+            m.holds.push(While::new(format!("mofoods:cook/{}", c.step + 1), c.since, c.since + COOKS));
+            m.at = c.ends.filter(|_| !c.told);
+        }
+        if self.m.aims.is_empty() {
+            return Some(m);
+        }
+        const DAYS: i64 = 8;
+        let today = day_of(now.at, &now);
+        for n in 0..DAYS {
+            let day = add_days(today, n);
+            let end = day_start(add_days(day, 1), &now);
+            let (mut from, mut eaten) = (day_start(day, &now), model::Inside::new());
+            // From one meal to the next. What is planned counts from its time on.
+            let meals = self.m.day(cx, day);
+            for next in meals.iter().map(Some).chain([None]) {
+                let to = next.map_or(end, |x| x.t);
+                for a in &self.m.aims {
+                    let left = a.least.or(a.most).unwrap_or(0.0) - eaten.get(&a.nutrient).copied().unwrap_or(0.0);
+                    if left > 0.0 && to > from {
+                        m.holds.push(While::new(format!("mofoods:left/{} {}", a.nutrient, few(left * nutrient(&a.nutrient).map_or(1.0, |n| n.by)).replace(',', "")), from, to));
+                    }
+                }
+                if let Some(x) = next {
+                    model::add_up(&mut eaten, &x.inside(), 1.0);
+                    from = x.t;
+                }
             }
         }
-        // Another day begins with all of its goals.
-        Some(self.stove(cx).unwrap_or(600.0))
+        // All of this is made anew while a day of it is left.
+        let again = day_start(add_days(today, DAYS - 1), &now);
+        m.at = Some(m.at.map_or(again, |a| a.min(again)));
+        Some(m)
     }
 
     fn view(&mut self, ui: &mut Ui, cx: &mut Cx, v: &View) {

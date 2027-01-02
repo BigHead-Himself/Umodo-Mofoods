@@ -65,4 +65,34 @@ fn a_day_of_food() {
     run(&mut q, "mofoods", "eat", json!({}));
     // It goes to the meal that was used last, breakfast.
     until(&mut q, "it was eaten", |_| records(&w, "food.meal").iter().rfind(|r| r["v"]["name"] == "Breakfast").is_some_and(|r| r["v"]["rows"].as_array().unwrap().last().is_some_and(|x| x["unit"] == "portion" && x["title"] == "Lentil soup")));
+
+    // For its goals and for the stove it needn't run.
+    w.away(&mut q);
+    let second = |_: &umodo_try::Quiet| w.core.look_after_apps();
+    w.call("", "set", json!({"app": "mofoods", "name": "goals", "value": [{"nutrient": "protein", "least": 900.0}]}));
+    until(&mut q, "the core knows of the goal", |q| { second(q); w.held("mofoods:left").len() == 1 });
+    w.ends(&mut q, "mofoods");
+    let left = || w.held("mofoods:left/protein ")[0].rsplit(' ').next().unwrap().parse::<f64>().unwrap();
+    let before = left();
+    let meal = |at: i64, g: f64| json!({"kind": "food.meal", "t": at, "v": {"name": "Snack", "rows": [{"title": "Skyr", "amount": 100.0, "unit": "g", "in": {"protein": g}}]}});
+    let now = w.core.now().at;
+    w.call("mofoods", "track.add", meal(now - 1_000_000, 11.0));
+    until(&mut q, "there is less left", |q| { second(q); left() == before - 11.0 });
+    // What is planned counts from its time on.
+    w.call("mofoods", "track.add", meal(now + 90 * 60_000_000, 20.0));
+    until(&mut q, "it has seen the plan", |q| { second(q); w.core.left()["mofoods"].to_string().contains(&format!("protein {}", before - 31.0)) });
+    w.ends(&mut q, "mofoods");
+    assert_eq!(left(), before - 11.0);
+    w.clock(&mut q, "16:01");
+    w.second(&mut q);
+    assert_eq!((left(), q.shell.apps.running.contains_key("mofoods")), (before - 31.0, false));
+
+    let now = w.core.now().at;
+    w.call("", "set", json!({"app": "mofoods", "name": "cook", "value": {"recipe": "one", "title": "Lentil soup", "step": 1, "since": now, "ends": now + 4 * 60_000_000}}));
+    until(&mut q, "the core knows of the pot", |q| { second(q); w.held("mofoods:cook") == ["mofoods:cook/2"] });
+    w.ends(&mut q, "mofoods");
+    w.clock(&mut q, "16:05");
+    until(&mut q, "the step is done", |q| { second(q); q.says("Lentil soup, step 2 is done") });
+    w.ends(&mut q, "mofoods");
+    assert_eq!(w.held("mofoods:cook"), ["mofoods:cook/2"]);
 }

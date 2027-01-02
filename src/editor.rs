@@ -2,7 +2,9 @@
 
 use crate::Mofoods;
 use crate::model::{Inside, NUTRIENTS, few, look_up, nutrient, obj};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use umodo_formats::types::record::{HOUR, SECOND};
 use umodo_sdk::color::theme;
 use umodo_sdk::kit::{day_of, ms_of_day};
 use umodo_sdk::node::Group;
@@ -11,21 +13,27 @@ use umodo_sdk::parts::{Btn, Field, Num, Pop, TimeBox, ends, later, nest, pop, ro
 use umodo_sdk::ui::Ui;
 use umodo_sdk::{Area, Cx};
 
-/// A recipe on the stove.
-#[derive(Clone, Debug)]
+/// A recipe on the stove. It is kept with the settings, so that it goes on while Mofoods doesn't run.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Cook {
     pub recipe: String,
+    pub title: String,
     pub step: usize,
+    /// When it came to this step.
+    pub since: i64,
     /// When the countdown of this step ends.
-    pub ends: Option<std::time::Instant>,
+    pub ends: Option<i64>,
     pub told: bool,
 }
 
+/// What was left on the stove for so long isn't cooked any more.
+pub const COOKS: i64 = 12 * HOUR;
+
 impl Cook {
-    /// How many seconds are left of the countdown. Below 0: it is over since then.
-    pub fn left(&self) -> Option<f64> {
-        let (e, now) = (self.ends?, std::time::Instant::now());
-        Some(if e > now { (e - now).as_secs_f64() } else { -(now - e).as_secs_f64() })
+    /// How much is left of the countdown. Below 0: it is over since then.
+    pub fn left(&self, now: i64) -> Option<i64> {
+        Some(self.ends? - now)
     }
 }
 
@@ -234,7 +242,7 @@ impl Mofoods {
                 self.eat(cx, area, id);
             }
             if ui.add(Btn::new("Cook").icon("cooking-pot").tip("One step at a time, in large letters")).clicked() {
-                self.cook = Some(Cook { recipe: id.into(), step: 0, ends: None, told: false });
+                self.put_on(cx, id);
                 cx.beat();
             }
         });
@@ -256,10 +264,11 @@ impl Mofoods {
     }
 
     pub fn cooking(&mut self, ui: &mut Ui, cx: &mut Cx, area: Area) {
-        let Some(mut c) = self.cook.clone() else { return };
-        let Some(r) = self.m.items.get(&c.recipe).cloned() else { self.cook = None; return };
+        let Some(mut c) = self.cook.clone().filter(|_| self.m.items.waits.is_none()) else { return };
+        let Some(r) = self.m.items.get(&c.recipe).cloned() else { return self.stir(cx, None) };
         let t = theme();
         let l = steps(r.text("steps"));
+        let now = cx.clock();
         let mut end = false;
         ends(ui, |ui| ui.head("cooking-pot", r.title()), |ui| {
             ui.faint(&format!("Step {} of {}", (c.step + 1).min(l.len().max(1)), l.len().max(1)));
@@ -274,16 +283,15 @@ impl Mofoods {
         if let Some(s) = takes(&text) {
             ui.vertical_centered(|ui| {
                 // The core lets it go on.
-                match c.left() {
-                    Some(left) => show::Clock::left((left * 1000.0) as i64).ring(170.0, s * 1000).show(ui),
+                match c.left(now) {
+                    Some(left) => show::Clock::left(left / 1000).ring(170.0, s * 1000).show(ui),
                     None => show::Clock::at(s * 1000).ring(170.0, 0).show(ui),
                 };
                 ui.add_space(6.0);
                 let run = c.ends.is_some();
                 if ui.add(Btn::new(if run { "Stop the clock" } else { "Start the clock" }).icon(if run { "square" } else { "play" }).tip("The countdown of this step")).clicked() {
-                    c.ends = if run { None } else { Some(std::time::Instant::now() + std::time::Duration::from_secs(s as u64)) };
+                    c.ends = if run { None } else { Some(now + s * SECOND) };
                     c.told = false;
-                    cx.beat();
                 }
             });
         }
@@ -309,25 +317,37 @@ impl Mofoods {
                 }
             });
         });
-        if self.cook.as_ref().is_some_and(|b| b.step != c.step) || end {
-            cx.beat();
+        if self.cook.as_ref().is_some_and(|b| b.step != c.step) {
+            c.since = now;
         }
-        self.cook = (!end).then_some(c);
+        self.stir(cx, (!end).then_some(c));
     }
 
-    /// Says that a step is done, also when nothing of the app can be seen. How long until then.
+    /// A recipe comes onto the stove.
+    pub fn put_on(&mut self, cx: &mut Cx, id: &str) {
+        let title = self.m.items.get(id).map_or("The recipe", |r| r.title()).to_string();
+        self.stir(cx, Some(Cook { recipe: id.into(), title, since: cx.clock(), ..Default::default() }));
+    }
+
+    /// What is on the stove is different, or nothing is any more.
+    fn stir(&mut self, cx: &mut Cx, c: Option<Cook>) {
+        if c != self.cook {
+            self.cook = c;
+            let _ = cx.call("set", json!({"name": "cook", "value": self.cook}));
+            cx.beat();
+        }
+    }
+
+    /// Says that a step is done. How many seconds until then.
     pub fn stove(&mut self, cx: &mut Cx) -> Option<f64> {
-        let c = self.cook.as_mut()?;
-        cx.context(&format!("mofoods:cook/{}", c.step + 1));
-        let left = c.left()?;
-        if left > 0.0 {
-            return Some(left + 0.01);
+        let c = self.cook.clone().filter(|c| !c.told)?;
+        let left = c.left(cx.clock())?;
+        if left > 0 {
+            return Some(left as f64 / SECOND as f64 + 0.01);
         }
-        if !std::mem::replace(&mut c.told, true) {
-            let (id, step) = (c.recipe.clone(), c.step + 1);
-            let _ = cx.call("sound", json!({"name": "done"}));
-            cx.remind("bell-ring", self.m.items.get(&id).map_or("The recipe", |r| r.title()), &format!("step {step} is done"));
-        }
+        let _ = cx.call("sound", json!({"name": "done"}));
+        cx.remind("bell-ring", &c.title, &format!("step {} is done", c.step + 1));
+        self.stir(cx, Some(Cook { told: true, ..c }));
         None
     }
 
