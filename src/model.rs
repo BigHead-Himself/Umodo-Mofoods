@@ -177,8 +177,15 @@ pub struct Model {
     /// Names of the meals, and from which hour on.
     pub names: Vec<(String, i64)>,
     pub aims: Vec<Aim>,
-    /// What was there before each change, and after it.
-    steps: Vec<(Option<Meal>, Option<Meal>)>,
+    steps: Vec<Step>,
+}
+
+/// Meals that were changed at once.
+struct Step {
+    /// What was there before, and after it.
+    meals: Vec<(Option<Meal>, Option<Meal>)>,
+    /// How many changes to foods and recipes came before.
+    after: usize,
 }
 
 impl Default for Model {
@@ -310,8 +317,16 @@ impl Model {
     }
 
     pub fn change(&mut self, cx: &mut Cx, was: Option<Meal>, is: Option<Meal>) {
-        self.set(cx, &was, &is);
-        self.steps.push((was, is));
+        self.change_all(cx, vec![(was, is)]);
+    }
+
+    /// Several meals at once: they are taken back at once too.
+    pub fn change_all(&mut self, cx: &mut Cx, meals: Vec<(Option<Meal>, Option<Meal>)>) {
+        if meals.is_empty() {
+            return;
+        }
+        meals.iter().for_each(|(was, is)| self.set(cx, was, is));
+        self.steps.push(Step { meals, after: self.items.steps() });
         if self.steps.len() > 200 {
             self.steps.remove(0);
         }
@@ -331,12 +346,15 @@ impl Model {
         }
     }
 
-    /// Takes back what was done to meals. False: there is nothing.
+    /// Takes back what was done last, to meals or to foods and recipes. False: there is nothing.
     pub fn undo(&mut self, cx: &mut Cx) -> bool {
-        let Some((was, is)) = self.steps.pop() else { return self.items.undo(cx) };
-        // The track of a new one is known only once it is written.
-        let is = is.map(|m| if m.track.is_empty() { self.meals(cx, m.t, m.t + 1).pop().unwrap_or(m) } else { m });
-        self.set(cx, &is, &was);
+        let n = self.items.steps();
+        let Some(s) = self.steps.pop_if(|s| s.after >= n) else { return self.items.undo(cx) };
+        for (was, is) in s.meals.into_iter().rev() {
+            // The track of a new one is known only once it is written.
+            let is = is.map(|m| if m.track.is_empty() { self.meals(cx, m.t, m.t + 1).pop().unwrap_or(m) } else { m });
+            self.set(cx, &is, &was);
+        }
         true
     }
 

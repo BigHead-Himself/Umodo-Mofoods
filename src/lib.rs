@@ -3,19 +3,19 @@
 pub mod editor;
 pub mod journal;
 pub mod model;
+pub mod results;
 pub mod weight;
 
 use crate::editor::{COOKS, Cook};
 use crate::journal::Sight;
-use crate::model::{Model, NUTRIENTS, few, names, nutrient};
+use crate::model::{Model, few, names, nutrient};
 use jiff::civil::Date;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-use umodo_formats::time::utc_text;
-use umodo_formats::types::info::ViewKind;
+use std::rc::Rc;
 use umodo_formats::types::record::DAY;
-use umodo_formats::words::day::{add_days, long};
-use umodo_sdk::explore::{Did, Explorer, InfoKind, Item, Kind, Listed, Saved, Shown, Timed};
+use umodo_formats::words::day::add_days;
+use umodo_sdk::explore::{Bring, Did, Explorer, Timed};
 use umodo_sdk::kit::{Period, Scale, Word, day_of, day_start, ms_of_day, read};
 use umodo_sdk::parts::kit::Added;
 use umodo_sdk::parts::{Btn, row};
@@ -39,55 +39,18 @@ pub struct Mofoods {
     /// Which of its units the food editor shows what is in it for.
     pub per: usize,
     over: &'static str,
+    /// The days that have meals, and what that was worked out from.
+    eaten: Option<(u64, Rc<HashSet<Date>>)>,
 }
 
 /// F1 to F6.
 const SEEKS: [&str; 5] = ["Journal", "Recipes", "Foods", "Weight", "Nutrients"];
 
-fn list() -> Listed {
-    let mut infos = vec![
-        InfoKind::text("brand", "Brand", "tag").filter(),
-        InfoKind::new("portions", "Portions", "users", Shown::Number(String::new())),
-        InfoKind::new("takes", "Takes", "timer", Shown::Duration),
-        InfoKind::text("meal", "Meal", "utensils").filter(),
-        InfoKind::new("time", "Time", "clock", Shown::Time),
-        InfoKind::text("holds", "Holds", "list").wide(260.0),
-        InfoKind::text("source", "Source", "database").filter().unseen(),
-        InfoKind::new("eaten", "Eaten", "history", Shown::Number("times".into())),
-    ];
-    infos.extend(NUTRIENTS.iter().map(|n| {
-        let i = InfoKind::new(n.name, n.title, if n.icon.is_empty() { "circle-dot" } else { n.icon }, Shown::Number(n.unit.into()));
-        if ["energy", "protein", "carb", "lipid", "fiber", "salt"].contains(&n.name) { i } else { i.unseen() }
-    }));
-    infos.push(InfoKind::tags());
-    Listed::new(
-        vec![
-            Kind::new("day", "Days", "calendar", "Everything that was eaten on a day"),
-            Kind::new("meal", "Meals", "utensils", "What was eaten at once"),
-            Kind::new("food", "Foods", "apple", "What there is, and what is in it"),
-            Kind::new("recipe", "Recipes", "cooking-pot", "Foods that are cooked together"),
-        ],
-        infos,
-        &[],
-    )
-}
-
-fn seeks() -> Vec<Saved> {
-    vec![
-        Saved::new("Journal", "book-open", ViewKind::Table, "", "").extra("journal").about("What was eaten, day by day"),
-        Saved::new("Recipes", "cooking-pot", ViewKind::Cards, "@recipe", "energy;protein;takes;tag").about("Each with what a portion holds"),
-        Saved::new("Foods", "apple", ViewKind::Table, "@food", "brand;energy;protein;carb;sugar;fiber;lipid;saturated;salt").sort("name").about("What is in 100 g of each"),
-        Saved::new("Weight", "scale", ViewKind::Table, "", "").extra("weight").about("Each weighing, and where it goes"),
-        Saved::new("Nutrients", "layout-grid", ViewKind::Table, "", "").extra("nutrients").about("How close each day came to its goals"),
-        Saved::new("Days", "calendar-days", ViewKind::HeatMap, "@day", "energy;protein").axes("time", "energy").about("How much was eaten on each day of the year"),
-    ]
-}
-
 pub fn app() -> Box<dyn App> {
     Box::new(Mofoods {
         m: Model::default(),
-        ex: Timed::new(&["explore"], vec![("Journal", Scale::Day), ("Weight", Scale::Year), ("Nutrients", Scale::Month)], seeks(), list, |_, l| {
-            Explorer::new(l)
+        ex: Timed::new(&["explore"], vec![("Journal", Scale::Day), ("Weight", Scale::Year), ("Nutrients", Scale::Month), ("Days", Scale::Year)], results::seeks(), |_| {
+            Explorer::of(&["day", "meal", "food", "recipe"])
                 .nothing("Nothing yet", "What you eat, foods and recipes show up here.")
                 .with_own("journal", "Journal", "book-open")
                 .with_own("weight", "Weight", "scale")
@@ -101,6 +64,7 @@ pub fn app() -> Box<dyn App> {
         scanning: None,
         per: 0,
         over: "",
+        eaten: None,
     })
 }
 
@@ -247,7 +211,14 @@ impl Mofoods {
             self.ex.set_period(area, Period::new(Scale::Day, day));
         }
         let is = self.ex.period(area).unwrap_or(p);
-        let eaten: HashSet<Date> = self.m.meals(cx, now.at - 400 * DAY, now.at + 30 * DAY).iter().map(|m| day_of(m.t, &now)).collect();
+        let mark = self.m.past.mark ^ ((now.at / DAY) as u64) << 32;
+        let eaten = match &self.eaten {
+            Some((m, l)) if *m == mark => l.clone(),
+            _ => {
+                let l: Rc<HashSet<Date>> = Rc::new(self.m.meals(cx, now.at - 400 * DAY, now.at + 30 * DAY).iter().map(|m| day_of(m.t, &now)).collect());
+                self.eaten.insert((mark, l)).1.clone()
+            }
+        };
         self.ex.strip(ui, area, scales, &now, &|d| eaten.contains(&d), |_| ());
         let new = self.ex.period(area).unwrap_or(is);
         if new != is && scales == [Scale::Day] && let Some(s) = self.sights.get_mut(&area) {
@@ -286,9 +257,9 @@ impl Mofoods {
             "today" => self.go(cx, area, today),
             "previous" | "next" => {
                 let n = if name == "next" { 1 } else { -1 };
-                match self.ex.period(area) {
-                    Some(p) if p.scale != Scale::Day => { let mut p = p; p.step(n); self.ex.set_period(area, p) }
-                    _ => { let d = self.sights.get(&area).map_or(today, |s| s.day); self.go(cx, area, add_days(d, n)) }
+                match self.ex.period(area).filter(|p| p.scale != Scale::Day && self.ex.ex.when(area).is_some()) {
+                    Some(mut p) => { p.step(n); self.ex.set_period(area, p) }
+                    None => { let d = self.sights.get(&area).map_or(today, |s| s.day); self.go(cx, area, add_days(d, n)) }
                 }
             }
             "goals" => self.aiming = true,
@@ -305,57 +276,6 @@ impl Mofoods {
         }
         true
     }
-}
-
-/// All foods, recipes, meals and days.
-fn list_all(x: &Model, cx: &Cx) -> Vec<Item> {
-    let now = cx.now();
-    let mut n: BTreeMap<String, i64> = BTreeMap::new();
-    let meals = x.meals(cx, now.at - 400 * DAY, now.at + 30 * DAY);
-    meals.iter().flat_map(|m| &m.rows).for_each(|r| *n.entry(r.thing().to_string()).or_default() += 1);
-    let with = |mut i: Item, l: &model::Inside| {
-        for (k, v) in l {
-            let by = nutrient(k).map_or(1.0, |n| n.by);
-            let v = v * by;
-            let by = if v >= 99.5 { 1.0 } else if v >= 9.95 { 10.0 } else { 100.0 };
-            i = i.info(k, json!((v * by).round() / by));
-        }
-        i
-    };
-    let mut out = vec![];
-    for t in x.items.all() {
-        let food = t.kind == "food";
-        let icon = if !t.text("icon").is_empty() { t.text("icon") } else if food { "apple" } else { "cooking-pot" };
-        let mut i = Item::new(&t.kind, &t.id, t.title(), icon).hue(if food { 110.0 } else { 20.0 }).info("eaten", json!(n.get(&t.id).copied().unwrap_or(0)));
-        if !t.text("picture").is_empty() {
-            i = i.picture(t.text("picture"));
-        }
-        for k in ["brand", "portions", "takes", "source", "tag"] {
-            if !t.whole(k).is_null() {
-                i = i.info(k, t.whole(k).clone());
-            }
-        }
-        let inside = if food { t.whole("per-100").as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect() } else { x.of_recipe(&t.id) };
-        if !food {
-            i = i.info("holds", json!(x.rows_of(&t.id).iter().map(|r| r.title.clone()).collect::<Vec<_>>().join(", ")));
-        }
-        out.push(with(i, &inside));
-    }
-    let mut days: BTreeMap<Date, model::Inside> = BTreeMap::new();
-    for m in &meals {
-        let l = m.inside();
-        if m.t <= now.at {
-            model::add_up(days.entry(day_of(m.t, &now)).or_default(), &l, 1.0);
-        }
-        let i = Item::new("meal", format!("meal@{}#{}", m.track, m.t), &m.name, model::icon_of(&m.name)).hue(20.0).info("time", json!(utc_text(m.t))).info("meal", json!(m.name)).info("holds", json!(m.rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>().join(", ")));
-        let i = with(i, &l);
-        out.push(i.dim(m.t > now.at));
-    }
-    for (d, l) in days {
-        let t = day_start(d, &now);
-        out.push(with(Item::new("day", format!("day@{d}"), long(d), "calendar").hue(210.0).info("time", json!(utc_text(t))), &l));
-    }
-    out
 }
 
 impl App for Mofoods {
@@ -407,6 +327,7 @@ impl App for Mofoods {
             sections,
             commands: own,
             contexts,
+            types: results::types(),
             settings: vec![Setting::new("Journal", "meals", "Meals", "Their names, and from when on something counts for them", SetBy::Text, json!("Breakfast 5:00, Lunch 11:00, Snack 15:00, Dinner 17:30"))],
             tips: vec!["Type \"200 g of rice\" or \"2 eggs\" above to add it to the meal of this time.".into(), "Click a goal to see what counted for it.".into(), "Plan a meal by giving it a time that is still to come.".into()],
             ..Manifest::new("mofoods", "Mofoods", "apple", 20.0, "Nutrition: what is eaten, what is in it, and what it does to the weight")
@@ -437,12 +358,18 @@ impl App for Mofoods {
         let now = cx.now();
         let today = day_of(now.at, &now);
         self.m.items.keep(cx);
-        self.ex.open(cx, a, kind, state, today);
-        let mut s = Sight::new(state["day"].as_str().and_then(|d| d.parse().ok()).unwrap_or(today));
-        s.chosen = state["thing"].as_str().map(String::from);
-        self.sights.insert(a, s);
+        self.ex.open(cx, a, kind, state);
+        let day = state["day"].as_str().and_then(|d| d.parse().ok());
+        self.sights.insert(a, Sight::new(day.unwrap_or(today)));
         if let Some(x) = state["show"].as_str() {
             self.show(a, x);
+        }
+        if let Some(d) = day {
+            self.go(cx, a, d);
+        }
+        if let Some(id) = state["thing"].as_str() {
+            // Somebody wants to see just this one. Otherwise it is only selected, as it was.
+            self.choose(cx, a, id, state.get("seek").is_none());
         }
     }
 
@@ -452,13 +379,16 @@ impl App for Mofoods {
     }
 
     fn save(&self, a: Area) -> Value {
-        let mut v = self.ex.save(a);
-        if let (Some(s), Some(m)) = (self.sights.get(&a), v.as_object_mut())
-            && let Some(c) = &s.chosen
-        {
-            m.insert("thing".into(), json!(c));
-        }
-        v
+        self.sights.get(&a).and_then(|s| s.chosen.as_ref()).map_or(Value::Null, |c| json!({"thing": c}))
+    }
+
+    fn bring(&mut self, cx: &mut Cx, b: &mut Bring) {
+        self.bring_all(cx, b);
+    }
+
+    fn did(&mut self, cx: &mut Cx, what: Did) {
+        self.m.items.keep(cx);
+        self.done(cx, None, what);
     }
 
     fn tick(&mut self, cx: &mut Cx) {
@@ -514,30 +444,21 @@ impl App for Mofoods {
 
     fn view(&mut self, ui: &mut Ui, cx: &mut Cx, v: &View) {
         let a = v.area;
-        let mark = self.m.mark() ^ (cx.now().at / DAY) as u64;
-        // The list is the same for every period.
-        let m = &self.m;
-        self.ex.fill(a, mark, |_| Some(list_all(m, cx)));
         match v.section() {
             "add" => v.first_row(ui, |ui| self.top(ui, cx, a)),
             "goals" => self.goals_panel(ui, cx, a),
             "editor" => self.editor(ui, cx, a),
             "" if self.cook.is_some() => self.cooking(ui, cx, a),
             _ => {
+                let own = self.ex.ex.own(a);
+                if v.is_main() && (own.is_some() || self.ex.ex.when(a).is_some()) {
+                    self.strip(ui, cx, a, if own.as_deref() == Some("journal") { &[Scale::Day] } else { &[Scale::Week, Scale::Month, Scale::Year] });
+                }
                 if !self.ex.ex.view(ui, v) && v.is_main() {
-                    match self.ex.ex.own(a).as_deref() {
-                        Some("weight") => {
-                            self.strip(ui, cx, a, &[Scale::Week, Scale::Month, Scale::Year]);
-                            self.weight_view(ui, cx, a);
-                        }
-                        Some("nutrients") => {
-                            self.strip(ui, cx, a, &[Scale::Week, Scale::Month, Scale::Year]);
-                            self.nutrients_view(ui, cx, a);
-                        }
-                        _ => {
-                            self.strip(ui, cx, a, &[Scale::Day]);
-                            self.journal(ui, cx, a);
-                        }
+                    match own.as_deref() {
+                        Some("weight") => self.weight_view(ui, cx, a),
+                        Some("nutrients") => self.nutrients_view(ui, cx, a),
+                        _ => self.journal(ui, cx, a),
                     }
                     let s = self.sights.get(&a);
                     self.over = if !v.focus { "" } else if s.is_some_and(|s| s.over.is_some()) { "portion" } else { "nothing" };
@@ -549,28 +470,7 @@ impl App for Mofoods {
             self.scan(ui, cx, a);
         }
         for (area, d) in self.ex.ex.did() {
-            match d {
-                Did::Picked => {
-                    let i = self.ex.ex.active(Some(area)).filter(|i| i.kind == "food" || i.kind == "recipe").map(|i| i.id.clone());
-                    if let (Some(s), Some(id)) = (self.sights.get_mut(&area), i) {
-                        s.chosen = Some(id);
-                        self.side(cx, area, true);
-                    }
-                }
-                Did::Open(i, _) => match i.kind.as_str() {
-                    "food" | "recipe" => self.choose(cx, area, &i.id, true),
-                    "day" => if let Ok(d) = i.id.trim_start_matches("day@").parse() { self.go(cx, area, d) },
-                    _ => if let Some(t) = i.id.rsplit_once('#').and_then(|x| x.1.parse::<i64>().ok()) { self.go(cx, area, day_of(t, &cx.now())) },
-                },
-                Did::Act(n, l) if n == "delete" => {
-                    let ids: Vec<String> = l.iter().filter(|i| self.m.items.get(&i.id).is_some()).map(|i| i.id.clone()).collect();
-                    if !ids.is_empty() {
-                        self.m.items.remove(cx, &ids, "What was deleted");
-                    }
-                }
-                Did::Act(n, _) if n == "new" => { self.command(cx, area, "new-recipe"); }
-                _ => {}
-            }
+            self.done(cx, Some(area), d);
         }
     }
 
